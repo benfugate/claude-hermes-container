@@ -38,6 +38,10 @@ docker image inspect ghcr.io/benfugate/claude-hermes-container:latest \
 
 ## Deployment notes
 
+- **Local patches** in `patches/` are applied to upstream at build time (see
+  `patches/README.md`). Today: thread hire/fire keywords no longer hijack ordinary
+  chat, and the per-turn timeout reads `HERMES_TURN_TIMEOUT_MS` (image default
+  20 min, upstream hardcodes 5). A submodule bump that conflicts fails the build.
 - **No published port.** claude-hermes removed the upstream web dashboard; Telegram
   and Discord are the only interfaces.
 - **State lives in `/root/.claude`** (declared as a volume). claude-hermes resolves

@@ -72,6 +72,14 @@ ENV PATH="/root/.claude/npm-global/bin:/root/.claude/python-user/bin:/root/.clau
 # build time) keeps the build reproducible from the committed pointer.
 WORKDIR /app
 COPY upstream/ /app/
+# Local fixes on top of the pinned upstream, applied at build time so the
+# submodule stays a clean pointer. A Dependabot bump that touches the same
+# lines makes `git apply` fail, which fails the PR build instead of silently
+# shipping without the fix. See patches/README.md.
+COPY patches/ /tmp/patches/
+# Run from / : /app holds the submodule's dangling .git pointer file, which
+# would make git treat /app as a (broken) repository.
+RUN cd / && git apply --verbose --directory=app /tmp/patches/*.patch && rm -rf /tmp/patches
 RUN bun install --frozen-lockfile
 
 COPY entrypoint.sh /entrypoint.sh
@@ -80,6 +88,10 @@ COPY entrypoint.sh /entrypoint.sh
 COPY claude-auth-wrapper.sh /usr/local/bin/hermes-claude
 RUN chmod +x /entrypoint.sh /usr/local/bin/hermes-claude
 ENV HERMES_CLAUDE_BIN=/usr/local/bin/hermes-claude
+# Per-turn wall clock for each `claude` run (patches/0001). Upstream hardcodes
+# 5 min; 20 min matches what the old claudeclaw setup allowed for ops turns.
+# Override per container with the same env var in the template.
+ENV HERMES_TURN_TIMEOUT_MS=1200000
 # Optional scheduled /reset (SESSION_RESET_CRON); imports upstream's cron parser from /app.
 COPY session-reset.ts /opt/hermes-container/session-reset.ts
 

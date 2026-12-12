@@ -1,0 +1,156 @@
+diff --git a/src/commands/discord-intent.test.ts b/src/commands/discord-intent.test.ts
+index 19fe3bb..c3b2ef9 100644
+--- a/src/commands/discord-intent.test.ts
++++ b/src/commands/discord-intent.test.ts
+@@ -151,6 +151,34 @@ describe("classifyThreadIntent — keyword position and prefixes", () => {
+   });
+ });
+ 
++describe("classifyThreadIntent — verbs inside ordinary chat are not commands", () => {
++  test("verb mid-sentence → null", () => {
++    expect(
++      classifyThreadIntent(
++        "Please add all hdhomerun channels to stream through dispatcharr? Then I could remove hdhomerun from channels as a source?",
++      ),
++    ).toBeNull();
++  });
++
++  test("verb after more than one greeting word → null", () => {
++    expect(classifyThreadIntent("can you please, delete the old logs")).toBeNull();
++  });
++
++  test("verb as a prefix of a longer word → null", () => {
++    expect(classifyThreadIntent("Firewalla is dropping DNS again")).toBeNull();
++    expect(classifyThreadIntent("deployment failed on helios")).toBeNull();
++    expect(classifyThreadIntent("killed the stuck container")).toBeNull();
++  });
++
++  test("verb at the start, followed by punctuation, still works", () => {
++    expect(classifyThreadIntent("fire: Alice")).toEqual({ action: "fire", names: ["Alice"] });
++  });
++
++  test("single-char CJK verb mid-sentence → null", () => {
++    expect(classifyThreadIntent("我想問一下 撤 諸葛亮")).toBeNull();
++  });
++});
++
+ describe("classifyThreadIntent — name-splitting separators", () => {
+   test("comma-separated: 'hire Alice, Bob'", () => {
+     const result = classifyThreadIntent("hire Alice, Bob");
+diff --git a/src/commands/discord-intent.ts b/src/commands/discord-intent.ts
+index 6042b96..9c171e6 100644
+--- a/src/commands/discord-intent.ts
++++ b/src/commands/discord-intent.ts
+@@ -50,15 +50,38 @@ interface Match {
+   action: "hire" | "fire";
+ }
+ 
++// A command must open the message. The only thing allowed in front of the verb
++// is one short greeting word ended by punctuation ("hey, hire Alice",
++// "你好，派出 劉備"). Without this, ordinary chat such as "...then I could remove
++// the hdhomerun from channels" was read as "fire threads the/hdhomerun/from/...".
++const ALLOWED_PREFIX = /^\s*(?:[^\s,.;:!?，。、！？：；]{1,12}[,，!！:：]\s*)?$/u;
++
++function isAnchored(text: string, index: number): boolean {
++  return ALLOWED_PREFIX.test(text.slice(0, index));
++}
++
++// ASCII verbs must be whole words, so "Firewalla", "deployment" or "killed"
++// never match. CJK verbs keep upstream's behaviour (no word spacing in CJK).
++function isAsciiWord(kw: string): boolean {
++  return /^[a-z]+$/i.test(kw);
++}
++
+ function findMultiMatch(text: string, keywords: readonly string[], action: "hire" | "fire"): Match | null {
+   const lower = text.toLowerCase();
+   let best: Match | null = null;
+   for (const kw of keywords) {
+     const needle = kw.toLowerCase();
+-    const idx = lower.indexOf(needle);
+-    if (idx === -1) continue;
+-    if (!best || idx < best.index) {
+-      best = { index: idx, end: idx + kw.length, action };
++    let from = 0;
++    while (from <= lower.length) {
++      const idx = lower.indexOf(needle, from);
++      if (idx === -1) break;
++      from = idx + needle.length;
++      if (!isAnchored(text, idx)) break; // later occurrences are even further in
++      if (isAsciiWord(kw) && !isBoundary(text[idx + kw.length])) continue;
++      if (!best || idx < best.index) {
++        best = { index: idx, end: idx + kw.length, action };
++      }
++      break;
+     }
+   }
+   return best;
+@@ -72,6 +95,7 @@ function findSingleMatch(text: string, keywords: readonly string[], action: "hir
+       const idx = text.indexOf(kw, from);
+       if (idx === -1) break;
+       const after = text[idx + kw.length];
++      if (!isAnchored(text, idx)) break;
+       if (isBoundary(after)) {
+         if (!best || idx < best.index) {
+           best = { index: idx, end: idx + kw.length, action };
+diff --git a/src/commands/discord.ts b/src/commands/discord.ts
+index 2c04824..bd9c71d 100644
+--- a/src/commands/discord.ts
++++ b/src/commands/discord.ts
+@@ -425,6 +425,18 @@ export async function handleMessageCreate(token: string, message: DiscordMessage
+   return enqueueBridge("discord", message.channel_id, () => processMessageCreate(token, message));
+ }
+ 
++async function anyThreadNamed(token: string, parentId: string, names: string[]): Promise<boolean> {
++  const wanted = new Set(names.map(n => n.toLowerCase()));
++  for (const [tid, info] of knownThreads.entries()) {
++    if (info.parentId !== parentId) continue;
++    try {
++      const ch = await discordApi<{ name: string }>(token, "GET", `/channels/${tid}`);
++      if (wanted.has(ch.name.toLowerCase())) return true;
++    } catch { /* thread might be gone */ }
++  }
++  return false;
++}
++
+ async function processMessageCreate(token: string, message: DiscordMessage): Promise<void> {
+   const config = getSettings().discord;
+ 
+@@ -447,7 +459,18 @@ async function processMessageCreate(token: string, message: DiscordMessage): Pro
+   const cleanContent = botUserId
+     ? content.replace(new RegExp(`<@!?${botUserId}>`, "g"), "").trim()
+     : content;
+-  const threadIntent = isGuild && cleanContent.length < 200 ? classifyThreadIntent(cleanContent) : null;
++  let threadIntent = isGuild && cleanContent.length < 200 ? classifyThreadIntent(cleanContent) : null;
++  // A "fire" that names no existing thread in this channel is ordinary chat
++  // ("remove hdhomerun from channels"), not a thread command: let Claude answer it
++  // instead of replying "❌ <word> — not found" for every word. Only for users who
++  // could manage threads at all; everyone else still gets the refusal below.
++  if (
++    threadIntent?.action === "fire" &&
++    getSettings().discord.allowedUserIds.includes(userId) &&
++    !(await anyThreadNamed(config.token, channelId, threadIntent.names))
++  ) {
++    threadIntent = null;
++  }
+   return routeConversation(channelId, userId, message.guild_id, ({ target, policy, isThread }) => {
+     if (!isChannelAuthorized(userId, getSettings().discord.allowedUserIds, isGuild, policy)) return Promise.resolve();
+     if (threadIntent?.names.length && !getSettings().discord.allowedUserIds.includes(userId)) {
+diff --git a/src/runner.ts b/src/runner.ts
+index f729b6b..4b5e725 100644
+--- a/src/runner.ts
++++ b/src/runner.ts
+@@ -209,8 +209,12 @@ function buildChildEnv(baseEnv: Record<string, string>, model: string, api: stri
+   return childEnv;
+ }
+ 
+-/** Default timeout for a single Claude Code invocation (5 minutes). */
+-const CLAUDE_TIMEOUT_MS = 5 * 60 * 1000;
++/**
++ * Timeout for a single Claude Code invocation. 5 minutes unless
++ * HERMES_TURN_TIMEOUT_MS is set (settings.json cannot carry it: parseSettings
++ * drops unknown keys, so `sessionTimeoutMs` never reaches this code).
++ */
++const CLAUDE_TIMEOUT_MS = Number(process.env.HERMES_TURN_TIMEOUT_MS) || 5 * 60 * 1000;
+ 
+ async function runClaudeOnce(
+   baseArgs: string[],
